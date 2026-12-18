@@ -636,13 +636,20 @@ PluginComponent {
         }
     }
 
+    // Last measured popout content height. contentWrapper lives inside the popoutContent
+    // Component, so it is out of scope here; the content reports its height instead.
+    property real popoutContentHeight: 0
+
     popoutWidth: 400
-    popoutHeight: Math.max(200, contentWrapper.implicitHeight + 60)
+    popoutHeight: Math.max(200, popoutContentHeight + PopoutMetrics.contentPadding * 2)
 
     popoutContent: Component {
         PopoutComponent {
             id: popup
             headerText: "Dank ASUS Control"
+
+            onImplicitHeightChanged: root.popoutContentHeight = implicitHeight
+            Component.onCompleted: root.popoutContentHeight = implicitHeight
 
             function onOpened() {
                 procPowerGet.running = true;
@@ -1035,12 +1042,12 @@ PluginComponent {
                                     DankIcon {
                                         name: "memory"
                                         size: 18
-                                        color: root.activeGpuMode === modelData ? Theme.base : Theme.surfaceText
+                                        color: root.activeGpuMode === modelData ? Theme.onPrimary : Theme.surfaceText
                                     }
 
                                     StyledText {
                                         text: modelData
-                                        color: root.activeGpuMode === modelData ? Theme.base : Theme.surfaceText
+                                        color: root.activeGpuMode === modelData ? Theme.onPrimary : Theme.surfaceText
                                         font.weight: root.activeGpuMode === modelData ? Font.Bold : Font.Normal
                                     }
                                 }
