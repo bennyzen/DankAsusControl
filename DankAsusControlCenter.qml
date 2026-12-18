@@ -5,6 +5,7 @@ import qs.Common
 import qs.Services
 import qs.Widgets
 import qs.Modules.Plugins
+import qs.Modals.Common
 
 PluginComponent {
     id: root
@@ -222,58 +223,78 @@ PluginComponent {
         }
     }
 
-    // [NOTE] Aggresive Default (Hopefully never gets used.)
-    property var logoutCommand: ["loginctl", "terminate-session", "self"]
-    readonly property var desktopSpecificCommands: {
-        "hyprland": ["hyprctl", "dispatch", "exit"],
-        "niri": ["niri", "msg", "action", "quit"],
-        "sway": ["swaymsg", "exit"],
-        "river": ["riverctl", "exit"],
-        "wayfire": ["wayfire", "exit"],
-        "kde": ["qdbus", "org.kde.Shutdown", "/Shutdown", "logout"],
-        "gnome": ["gnome-session-quit", "--logout", "--no-prompt"]
-    }
+    // --- GPU mode switching ---
+    // supergfxd SIGKILLs every process holding /dev/nvidia* when it switches,
+    // and silently rolls back if something still holds the dGPU's DRM nodes.
+    // So a switch is: scan holders -> confirm -> supergfxctl -m -> verify -g.
+    property string gpuPendingMode: ""
+    property var gpuNvidiaUsers: []   // [{ pid, name }] holders of /dev/nvidia*
+    property var gpuDrmUsers: []      // [{ pid, name, nodes }] holders of the NVIDIA card/render node
+    property string gpuSetErrors: ""
+    property int gpuVerifyAttempts: 0
+    readonly property int gpuVerifyMaxAttempts: 5
+    readonly property bool gpuBusy: procGpuScan.running || procGpuSet.running || procGpuVerify.running || gpuVerifyTimer.running
 
+    signal gpuSwitchConfirmRequested(string mode, string title, string message, bool risky)
+
+    // Lists processes using the NVIDIA GPU, one per line:
+    //   N <pid> <comm>          holds a /dev/nvidia* device (will be killed)
+    //   D <pid> <node> <comm>   holds the NVIDIA DRM card/render node (switch will likely fail)
+    // fuser prints PIDs on stdout and file names on stderr. Only processes this
+    // user can inspect are found, which covers the user's own apps.
     Process {
-        id: procDetectSession
-        command: ["sh", "-c", "echo $XDG_CURRENT_DESKTOP"]
-        // Run Immediately On Load
-        running: true
+        id: procGpuScan
+        command: ["sh", "-c", "for p in $(fuser /dev/nvidia* 2>/dev/null); do printf 'N %s %s\\n' \"$p\" \"$(ps -o comm= -p \"$p\")\"; done; " + "for c in /sys/class/drm/card*; do case ${c##*/} in *-*) continue ;; esac; " + "[ \"$(cat \"$c/device/vendor\" 2>/dev/null)\" = 0x10de ] || continue; " + "for n in \"$c\" \"$c\"/device/drm/renderD*; do [ -e \"$n\" ] || continue; " + "for p in $(fuser \"/dev/dri/${n##*/}\" 2>/dev/null); do printf 'D %s %s %s\\n' \"$p\" \"${n##*/}\" \"$(ps -o comm= -p \"$p\")\"; done; done; done; true"]
         stdout: SplitParser {
-            onRead: line => {
-                const desktop = line.trim().toLowerCase();
-                console.log("Detected Desktop:", desktop);
-                if (root.desktopSpecificCommands[desktop]) {
-                    root.logoutCommand = root.desktopSpecificCommands[desktop];
-                }
-            }
+            onRead: line => root.addGpuUser(line.trim())
         }
-    }
-
-    Process {
-        id: procLogout
-        command: root.logoutCommand
-    }
-
-    Timer {
-        id: logoutDelayTimer
-        interval: 5000
-        repeat: false
-        onTriggered: procLogout.running = true
+        onExited: code => root.requestGpuConfirm()
     }
 
     Process {
         id: procGpuSet
         command: ["supergfxctl", "-m", "Hybrid"]
         stderr: SplitParser {
-            onRead: line => ToastService.showError("GPU Error", line)
-        }
-        onExited: code => {
-            if (code === 0) {
-                ToastService.showInfo("GPU Mode Set. Session ending in 5 seconds...");
-                logoutDelayTimer.start();
+            onRead: line => {
+                var trimmed = line.trim();
+                if (trimmed.length > 0)
+                    root.gpuSetErrors += (root.gpuSetErrors.length > 0 ? "\n" : "") + trimmed;
             }
         }
+        onExited: code => {
+            if (code !== 0) {
+                ToastService.showError("GPU switch to " + root.gpuPendingMode + " failed", root.gpuSetErrors.length > 0 ? root.gpuSetErrors : "supergfxctl exited with code " + code + ", see journalctl -u supergfxd");
+                procGpuGet.running = true;
+                root.gpuPendingMode = "";
+                return;
+            }
+            root.gpuVerifyAttempts = 0;
+            procGpuVerify.running = true;
+        }
+    }
+
+    // Re-reads the mode after a switch. supergfxd may still be settling (or
+    // rolling back), so a mismatch is retried a few times before it counts.
+    Process {
+        id: procGpuVerify
+        property string mode: ""
+        command: ["supergfxctl", "-g"]
+        stdout: SplitParser {
+            onRead: line => {
+                var trimmed = line.trim();
+                if (trimmed.length > 0)
+                    procGpuVerify.mode = trimmed;
+            }
+        }
+        onStarted: procGpuVerify.mode = ""
+        onExited: code => root.checkGpuVerify(procGpuVerify.mode)
+    }
+
+    Timer {
+        id: gpuVerifyTimer
+        interval: 1000
+        repeat: false
+        onTriggered: procGpuVerify.running = true
     }
 
     Process {
@@ -437,13 +458,93 @@ PluginComponent {
         root.activeProfile = name;
     }
 
+    // Click on a GPU mode: scan for NVIDIA users first, then ask for confirmation.
     function setGpuMode(mode) {
-        if (mode === root.activeGpuMode)
+        if (mode === root.activeGpuMode || root.gpuBusy)
             return;
-        if (procGpuSet.running)
+        root.gpuPendingMode = mode;
+        root.gpuNvidiaUsers = [];
+        root.gpuDrmUsers = [];
+        procGpuScan.running = true;
+    }
+
+    function addGpuUser(line) {
+        var parts = line.split(" ");
+        var pid = parseInt(parts[1]);
+        if (isNaN(pid))
             return;
+        if (parts[0] === "N" && parts.length >= 3) {
+            if (root.gpuNvidiaUsers.some(u => u.pid === pid))
+                return;
+            root.gpuNvidiaUsers = root.gpuNvidiaUsers.concat([{ "pid": pid, "name": parts.slice(2).join(" ") || "?" }]);
+        } else if (parts[0] === "D" && parts.length >= 4) {
+            const node = parts[2];
+            const users = root.gpuDrmUsers.slice();
+            const existing = users.find(u => u.pid === pid);
+            if (existing) {
+                if (!existing.nodes.includes(node))
+                    existing.nodes.push(node);
+            } else {
+                users.push({ "pid": pid, "name": parts.slice(3).join(" ") || "?", "nodes": [node] });
+            }
+            root.gpuDrmUsers = users;
+        }
+    }
+
+    function formatGpuUsers(users, withNodes) {
+        var maxShown = 10;
+        var lines = users.slice(0, maxShown).map(u => "  \u2022 " + u.name + " (PID " + u.pid + (withNodes ? ", " + u.nodes.join(", ") : "") + ")");
+        if (users.length > maxShown)
+            lines.push("  \u2026 and " + (users.length - maxShown) + " more");
+        return lines.join("\n");
+    }
+
+    function requestGpuConfirm() {
+        var mode = root.gpuPendingMode;
+        if (mode.length === 0)
+            return;
+        var message = "supergfxd will switch the GPU from " + root.activeGpuMode + " to " + mode + ". You stay logged in.\n\n";
+        if (root.gpuNvidiaUsers.length > 0)
+            message += "These apps are using the NVIDIA GPU and will be closed without saving:\n" + root.formatGpuUsers(root.gpuNvidiaUsers, false);
+        else
+            message += "No apps are using the NVIDIA GPU.";
+        var risky = root.gpuDrmUsers.length > 0;
+        if (risky)
+            message += "\n\nWarning: these processes hold the NVIDIA display device, so the switch will probably fail and supergfxd will stay in " + root.activeGpuMode + ":\n" + root.formatGpuUsers(root.gpuDrmUsers, true);
+        root.gpuSwitchConfirmRequested(mode, "Switch GPU to " + mode + "?", message, risky || root.gpuNvidiaUsers.length > 0);
+    }
+
+    function confirmGpuMode(mode) {
+        if (root.gpuBusy || mode !== root.gpuPendingMode || mode === root.activeGpuMode) {
+            root.gpuPendingMode = "";
+            return;
+        }
+        root.gpuSetErrors = "";
         procGpuSet.command = ["supergfxctl", "-m", mode];
         procGpuSet.running = true;
+    }
+
+    function cancelGpuMode() {
+        root.gpuPendingMode = "";
+    }
+
+    function checkGpuVerify(current) {
+        var mode = root.gpuPendingMode;
+        if (current.length > 0)
+            root.activeGpuMode = current;
+        if (current === mode) {
+            ToastService.showInfo("GPU mode switched to " + mode);
+            root.gpuPendingMode = "";
+            procGpuList.running = true;
+            return;
+        }
+        root.gpuVerifyAttempts += 1;
+        if (root.gpuVerifyAttempts < root.gpuVerifyMaxAttempts) {
+            gpuVerifyTimer.start();
+            return;
+        }
+        ToastService.showError("GPU switch to " + mode + " failed", "Still in " + (current || "an unknown mode") + ", see journalctl -u supergfxd");
+        root.gpuPendingMode = "";
     }
 
     function setBatteryLimit(limit) {
@@ -902,12 +1003,12 @@ PluginComponent {
                         color: Theme.surfaceVariantText
                         visible: !root.supergfxCtlInfo.includes("MISSING")
                     }
-                    // GPU Mode warning
+                    // GPU Mode note
                     StyledText {
                         width: parent.width
-                        text: "Switching GPU mode will trigger an immediate logout."
-                        font.pixelSize: Theme.fontSizeMedium
-                        color: Theme.error
+                        text: root.gpuBusy && root.gpuPendingMode.length > 0 && !procGpuScan.running ? "Switching to " + root.gpuPendingMode + "\u2026" : "Switching closes apps using the NVIDIA GPU; you stay logged in."
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
                         visible: !root.supergfxCtlInfo.includes("MISSING")
@@ -944,14 +1045,38 @@ PluginComponent {
                                     }
                                 }
 
+                                opacity: root.gpuBusy && root.activeGpuMode !== modelData ? 0.5 : 1
+
                                 MouseArea {
                                     anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
+                                    enabled: !root.gpuBusy
+                                    cursorShape: root.activeGpuMode === modelData ? Qt.ArrowCursor : Qt.PointingHandCursor
                                     onClicked: root.setGpuMode(modelData)
                                 }
                             }
                         }
                     }
+                }
+
+                // GPU switch confirmation, drawn over the popout content.
+                ConfirmDialogOverlay {
+                    id: gpuConfirm
+                    anchors.fill: parent
+                }
+            }
+
+            Connections {
+                target: root
+                function onGpuSwitchConfirmRequested(mode, title, message, risky) {
+                    gpuConfirm.showWithOptions({
+                        "title": title,
+                        "message": message,
+                        "confirmText": "Switch",
+                        "cancelText": "Cancel",
+                        "danger": risky,
+                        "onConfirm": function () { root.confirmGpuMode(mode); },
+                        "onCancel": function () { root.cancelGpuMode(); }
+                    });
                 }
             }
             // Version and installation status
